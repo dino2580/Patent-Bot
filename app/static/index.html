@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Antigravity Patent Intelligence</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/styles.css">
+    <meta name="description" content="Production-grade AI patent analyzer with agentic RAG.">
+</head>
+<body class="dark-theme">
+    <div class="app-layout">
+        <!-- Sidebar: Documents & Upload -->
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <div class="logo">
+                    <span class="logo-icon">▲</span>
+                    <span class="logo-text">PatentBot</span>
+                </div>
+                <button id="health-indicator" class="health-btn" title="System Status">
+                    <span class="pulse-dot"></span>
+                </button>
+            </div>
+
+            <div class="upload-wrapper">
+                <label for="file-input" class="upload-compact" id="upload-dropzone">
+                    <svg class="icon-upload" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                        <polyline points="17 8 12 3 7 8"></polyline>
+                        <line x1="12" y1="3" x2="12" y2="15"></line>
+                    </svg>
+                    <span>Upload Patent</span>
+                    <input type="file" id="file-input" accept=".pdf" multiple hidden>
+                </label>
+                <div id="upload-mini-progress" class="mini-progress hidden">
+                    <div class="mini-bar"><div class="mini-fill"></div></div>
+                </div>
+            </div>
+
+            <nav class="sidebar-nav">
+                <h3>Documents</h3>
+                <div id="documents-list" class="doc-list-v2">
+                    <div class="doc-skeleton"></div>
+                    <div class="doc-skeleton"></div>
+                </div>
+            </nav>
+
+            <div class="sidebar-footer">
+                <div class="user-badge">
+                    <div class="avatar">D</div>
+                    <div class="user-name">Guest User</div>
+                </div>
+            </div>
+        </aside>
+
+        <!-- Main Content: Chat -->
+        <main class="chat-main">
+            <header class="chat-header">
+                <div class="active-doc-info">
+                    <span class="status-badge" id="current-doc-status">Offline</span>
+                    <h2 id="current-doc-title">Select a document to begin</h2>
+                </div>
+                <div class="header-actions">
+                    <button class="icon-btn" title="Clear Chat" id="clear-chat-btn">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                    </button>
+                </div>
+            </header>
+
+            <section class="summary-strip" id="document-summary-strip">
+                <div class="summary-doc-card">
+                    <div class="summary-doc-icon">📄</div>
+                    <div class="summary-doc-copy">
+                        <div class="summary-kicker" id="summary-kicker">No document selected</div>
+                        <div class="summary-title" id="summary-title">Select a patent to inspect its claims and evidence</div>
+                        <div class="summary-subtitle" id="summary-subtitle">The summary strip will show readiness, OCR quality, indexing, and answer confidence for the active document.</div>
+                    </div>
+                </div>
+                <div class="summary-metrics" id="summary-metrics">
+                    <div class="summary-metric">
+                        <span class="metric-label">Pages</span>
+                        <span class="metric-value">--</span>
+                    </div>
+                    <div class="summary-metric">
+                        <span class="metric-label">Claims</span>
+                        <span class="metric-value">--</span>
+                    </div>
+                    <div class="summary-metric">
+                        <span class="metric-label">OCR</span>
+                        <span class="metric-value">--</span>
+                    </div>
+                    <div class="summary-metric">
+                        <span class="metric-label">Chunks</span>
+                        <span class="metric-value">--</span>
+                    </div>
+                </div>
+            </section>
+
+            <div id="chat-status-banner" class="chat-status-banner" role="status" aria-live="polite" hidden></div>
+
+            <div id="chat-messages" class="messages-container">
+                <div class="welcome-card">
+                    <h2>Grounded Patent Analysis</h2>
+                    <p>Ask sophisticated questions about claims, specification, or figures. Evidence is cited directly from the document source.</p>
+                    <div class="suggested-queries">
+                        <button class="suggest-btn">What are the independent claims?</button>
+                        <button class="suggest-btn">Explain Figure 2 in detail.</button>
+                        <button class="suggest-btn">Summarize the field of invention.</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="chat-controls">
+                <form class="input-glass" id="chat-form">
+                    <div class="composer-quick-actions">
+                        <button id="demo-questions-toggle" class="demo-questions-toggle" type="button" aria-expanded="false">
+                            Demo Questions
+                            <span class="demo-questions-count">19 sets</span>
+                        </button>
+                    </div>
+                    <div id="demo-questions-panel" class="demo-questions-panel hidden" aria-hidden="true"></div>
+                    <textarea id="chat-input" placeholder="Ask anything about this patent..." rows="1"></textarea>
+                    <div class="controls-row">
+                        <div class="metadata-switches">
+                            <span class="meta-tag">Hybrid Search</span>
+                            <span class="meta-tag">Reranking</span>
+                        </div>
+                        <button id="send-btn" class="send-btn" type="submit" disabled>
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <line x1="22" y1="2" x2="11" y2="13"></line>
+                                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                            </svg>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </main>
+
+        <!-- Right Panel: Evidence Inspector -->
+        <aside class="inspector" id="inspector-panel">
+            <div class="inspector-header">
+                <div>
+                    <div class="inspector-eyebrow">Evidence</div>
+                    <h3>Inspector</h3>
+                </div>
+                <button class="close-btn" id="close-inspector" title="Collapse inspector" aria-label="Collapse inspector">×</button>
+            </div>
+            <div id="evidence-list" class="evidence-list-v2">
+                <div class="evidence-empty">
+                    <div class="empty-title">No evidence loaded</div>
+                    <div class="empty-copy">Ask a question and the inspector will fill with retrieved pages, confidence, and section context.</div>
+                </div>
+            </div>
+        </aside>
+    </div>
+
+    <!-- Modals / Overlays -->
+    <div id="toast-container"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="/static/app.js"></script>
+</body>
+</html>

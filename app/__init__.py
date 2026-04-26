@@ -1,0 +1,1 @@
+"""Patent Bot backend package."""
