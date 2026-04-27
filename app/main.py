@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.admin import router as admin_router
 from app.api.chat import router as chat_router
 from app.api.documents import router as documents_router
 from app.audit.service import ensure_audit_log_dir
@@ -45,6 +46,7 @@ def create_app() -> FastAPI:
 
     app.include_router(documents_router)
     app.include_router(chat_router)
+    app.include_router(admin_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

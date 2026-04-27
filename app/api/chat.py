@@ -114,6 +114,15 @@ def get_latest_chat_session_for_document(
     return payload
 
 
+@router.delete("/documents/{document_id}/session", status_code=204)
+def reset_chat_session_for_document(
+    document_id: str,
+    session: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> None:
+    ChatService(settings).reset_document_chat(session, document_id=document_id)
+
+
 @router.get("/responses/{response_id}")
 def get_chat_response(
     response_id: str,

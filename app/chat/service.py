@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import threading
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.audit.service import AuditLogger
 from app.chat.retrieval import EvidenceCandidate, HybridEvidenceRetriever, route_question
+from app.chat.presentation import build_chat_presentation
 from app.chat.synthesis import PatentAnswerSynthesizer
 from app.core.config import Settings
 from app.core.errors import api_error
@@ -39,7 +43,9 @@ class ChatAnswer:
     model: str | None
     query_cache_key: str
     pipeline_steps: list[str]
+    presentation: dict[str, Any] = field(default_factory=dict)
     follow_up_suggestions: list[str] = field(default_factory=list)
+    estimated_cost_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -50,7 +56,21 @@ class ChatTurnResult:
     attempts: int
 
 
+@dataclass(frozen=True)
+class CachedChatTurn:
+    evidence: list[EvidenceCandidate]
+    routes: list[str]
+    synthesis: Any
+    attempts: int
+
+
+_CHAT_ANSWER_CACHE: dict[str, CachedChatTurn] = {}
+_CHAT_ANSWER_CACHE_LOCK = threading.Lock()
+
+
 class ChatService:
+    MEMORY_MESSAGES = 4  # two prior user/assistant exchanges
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.retriever = HybridEvidenceRetriever()
@@ -128,7 +148,6 @@ class ChatService:
         if chat_session is None:
             yield f"[Error: session {session_id} not found]"
             return
-
         turn = self._answer_with_retries(
             session,
             chat_session=chat_session,
@@ -136,7 +155,6 @@ class ChatService:
             message=message,
             max_evidence=max_evidence,
         )
-
         yield from _chunk_text(turn.synthesis.answer)
         self._store_turn(
             session=session,
@@ -166,6 +184,8 @@ class ChatService:
             max_evidence=max_evidence,
             storage_dir=storage_dir,
             stage1_k=stage1_k,
+            use_semantic=True,
+            use_reranker=True,
         )
         return evidence[:max_evidence]
 
@@ -192,7 +212,7 @@ class ChatService:
         conversation_history = self._load_conversation_history(session, session_id=session_id)
         routes = route_question(message)
         audit = AuditLogger(session)
-        attempts = tuple(_search_attempts(max_evidence))
+        attempts = tuple(_search_attempts(max_evidence, chemistry_mode="chemistry" in routes))
         last_turn: ChatTurnResult | None = None
 
         for attempt_index, (evidence_limit, stage1_k) in enumerate(attempts, start=1):
@@ -218,6 +238,22 @@ class ChatService:
                 },
                 output_data=[candidate.to_public_dict() for candidate in evidence],
             )
+            cached_turn = self._lookup_cached_turn(
+                document_id=chat_session.document_id,
+                question=message,
+                evidence=evidence,
+                max_evidence=evidence_limit,
+            )
+            if cached_turn is not None:
+                last_turn = ChatTurnResult(
+                    evidence=cached_turn.evidence,
+                    routes=cached_turn.routes,
+                    synthesis=cached_turn.synthesis,
+                    attempts=attempt_index,
+                )
+                if _is_confident(cached_turn.synthesis.confidence) and not cached_turn.synthesis.insufficient_evidence:
+                    break
+                continue
             synthesis = self.synthesizer.answer(
                 question=message,
                 evidence=evidence,
@@ -255,6 +291,14 @@ class ChatService:
 
         if last_turn is None:
             raise api_error(503, "chat_retrieval_failed", "Chat retrieval failed.")
+        self._store_cached_turn(
+            document_id=chat_session.document_id,
+            question=message,
+            evidence=last_turn.evidence,
+            routes=last_turn.routes,
+            synthesis=last_turn.synthesis,
+            attempts=last_turn.attempts,
+        )
         return last_turn
 
     def _load_conversation_history(
@@ -268,7 +312,7 @@ class ChatService:
                 select(ChatMessage)
                 .where(ChatMessage.session_id == session_id)
                 .order_by(ChatMessage.created_at.asc())
-                .limit(10)
+                .limit(self.MEMORY_MESSAGES)
             )
         )
         return [{"role": row.role, "content": row.content} for row in history_rows]
@@ -298,7 +342,9 @@ class ChatService:
             routes=_loads_json_list(response.routes_json),
             model=response.model,
             query_cache_key=response.query_cache_key,
+            presentation=_loads_json_dict(response.presentation_json),
             follow_up_suggestions=_loads_json_list(response.follow_up_suggestions_json),
+            estimated_cost_usd=response.estimated_cost_usd,
             pipeline_steps=list(PAPERQA_FAKE_AGENT_TOOL_SEQUENCE),
         )
 
@@ -362,6 +408,77 @@ class ChatService:
             return None
         return self.get_session_messages(session, session_id=chat_session.id)
 
+    def reset_document_chat(
+        self,
+        session: Session,
+        *,
+        document_id: str,
+    ) -> dict[str, int]:
+        session_ids = list(
+            session.scalars(select(ChatSession.id).where(ChatSession.document_id == document_id))
+        )
+        if not session_ids:
+            return {"sessions_deleted": 0, "messages_deleted": 0, "responses_deleted": 0}
+
+        response_ids = list(
+            session.scalars(
+                select(ChatResponse.id).where(ChatResponse.session_id.in_(session_ids))
+            )
+        )
+
+        messages_deleted = 0
+        responses_deleted = 0
+        if response_ids:
+            session.execute(
+                delete(ChatResponseEvidence).where(ChatResponseEvidence.response_id.in_(response_ids))
+            )
+            responses_deleted = session.execute(
+                delete(ChatResponse).where(ChatResponse.id.in_(response_ids))
+            ).rowcount or 0
+        messages_deleted = session.execute(
+            delete(ChatMessage).where(ChatMessage.session_id.in_(session_ids))
+        ).rowcount or 0
+        sessions_deleted = session.execute(
+            delete(ChatSession).where(ChatSession.id.in_(session_ids))
+        ).rowcount or 0
+        session.commit()
+        return {
+            "sessions_deleted": sessions_deleted,
+            "messages_deleted": messages_deleted,
+            "responses_deleted": responses_deleted,
+        }
+
+    def _lookup_cached_turn(
+        self,
+        *,
+        document_id: str,
+        question: str,
+        evidence: list[EvidenceCandidate],
+        max_evidence: int,
+    ) -> CachedChatTurn | None:
+        cache_key = _chat_cache_key(document_id, question, evidence, max_evidence)
+        with _CHAT_ANSWER_CACHE_LOCK:
+            return _CHAT_ANSWER_CACHE.get(cache_key)
+
+    def _store_cached_turn(
+        self,
+        *,
+        document_id: str,
+        question: str,
+        evidence: list[EvidenceCandidate],
+        routes: list[str],
+        synthesis,
+        attempts: int,
+    ) -> None:
+        cache_key = _chat_cache_key(document_id, question, evidence, len(evidence))
+        with _CHAT_ANSWER_CACHE_LOCK:
+            _CHAT_ANSWER_CACHE[cache_key] = CachedChatTurn(
+                evidence=evidence,
+                routes=routes,
+                synthesis=synthesis,
+                attempts=attempts,
+            )
+
     def _store_turn(
         self,
         *,
@@ -404,6 +521,15 @@ class ChatService:
             query_cache_key=query_cache_key,
             model=synthesis.model,
             follow_up_suggestions_json=json.dumps(getattr(synthesis, "follow_up_suggestions", [])),
+            presentation_json=json.dumps(
+                build_chat_presentation(
+                    question=message,
+                    synthesis=synthesis,
+                    evidence=evidence,
+                    routes=routes,
+                )
+            ),
+            estimated_cost_usd=synthesis.estimated_cost_usd,
         )
         session.add_all([user_message, assistant_message, response])
         session.flush()
@@ -437,6 +563,7 @@ class ChatService:
             evidence=evidence,
             routes=routes,
             query_cache_key=query_cache_key,
+            presentation=_loads_json_dict(response.presentation_json),
         )
 
 
@@ -448,6 +575,7 @@ def _answer_from_parts(
     evidence: list[EvidenceCandidate],
     routes: list[str],
     query_cache_key: str,
+    presentation: dict[str, Any],
 ) -> ChatAnswer:
     return ChatAnswer(
         response_id=response_id,
@@ -460,7 +588,9 @@ def _answer_from_parts(
         model=synthesis.model,
         query_cache_key=query_cache_key,
         pipeline_steps=list(PAPERQA_FAKE_AGENT_TOOL_SEQUENCE),
+        presentation=presentation,
         follow_up_suggestions=getattr(synthesis, "follow_up_suggestions", []),
+        estimated_cost_usd=synthesis.estimated_cost_usd,
     )
 
 
@@ -474,7 +604,12 @@ def _chunk_text(text: str, size: int = 80) -> Iterator[str]:
         start += size
 
 
-def _search_attempts(initial_max_evidence: int) -> list[tuple[int, int]]:
+def _search_attempts(
+    initial_max_evidence: int,
+    chemistry_mode: bool = False,
+) -> list[tuple[int, int]]:
+    if chemistry_mode:
+        return [(min(3, initial_max_evidence), 50)]
     attempts: list[tuple[int, int]] = []
     for attempt in range(3):
         evidence_limit = min(20, initial_max_evidence + (attempt * 4))
@@ -531,3 +666,47 @@ def _loads_json_list(value: str | None) -> list[str]:
     except (TypeError, json.JSONDecodeError, ValueError):
         return []
     return parsed if isinstance(parsed, list) else []
+
+
+def _loads_json_dict(value: str | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except (TypeError, json.JSONDecodeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _normalize_question(question: str) -> str:
+    return re.sub(r"\s+", " ", question.strip().lower())
+
+
+def _chat_cache_key(
+    document_id: str,
+    question: str,
+    evidence: list[EvidenceCandidate],
+    max_evidence: int,
+) -> str:
+    normalized = _normalize_question(question)
+    payload = f"{document_id}|{normalized}|{_evidence_signature(evidence)}|{max_evidence}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _evidence_signature(evidence: list[EvidenceCandidate]) -> str:
+    parts = []
+    for item in evidence:
+        parts.append(
+            "|".join(
+                [
+                    str(item.chunk_id),
+                    str(item.page_number),
+                    item.section or "",
+                    item.block_type,
+                    f"{item.score:.4f}",
+                    hashlib.sha256(item.text.encode("utf-8")).hexdigest()[:16],
+                ]
+            )
+        )
+    payload = "\n".join(parts)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()

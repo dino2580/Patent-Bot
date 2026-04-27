@@ -226,6 +226,8 @@ class ChatResponse(Base):
     model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     prompt_version: Mapped[str] = mapped_column(String(64), default="patent-chat-v1")
     follow_up_suggestions_json: Mapped[str] = mapped_column(Text, default="[]")
+    presentation_json: Mapped[str] = mapped_column(Text, default="{}")
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     created_at: Mapped[datetime] = mapped_column(default=utc_now)
 
 

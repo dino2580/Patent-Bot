@@ -70,9 +70,25 @@ def route_question(question: str) -> list[str]:
         routes.append("comparison")
     if any(term in lowered for term in ("abstract", "summary", "background", "description")):
         routes.append("specification")
+    if any(
+        term in lowered
+        for term in (
+            "reaction",
+            "reactant",
+            "product",
+            "equation",
+            "formula",
+            "chemistry",
+            "rwgs",
+            "syngas",
+            "methanol",
+            "fischer-tropsch",
+        )
+    ):
+        routes.append("chemistry")
     if not routes:
         routes.append("general")
-    return routes
+    return list(dict.fromkeys(routes))
 
 
 class HybridEvidenceRetriever:
@@ -94,6 +110,8 @@ class HybridEvidenceRetriever:
         max_evidence: int,
         storage_dir: Path | None = None,
         stage1_k: int | None = None,
+        use_semantic: bool = True,
+        use_reranker: bool = True,
     ) -> list[EvidenceCandidate]:
         """Run full two-stage retrieval pipeline."""
         routes = route_question(question)
@@ -104,7 +122,7 @@ class HybridEvidenceRetriever:
 
         # ── Stage 1b: Semantic cosine search ──────────────────────────────
         sem_results: list[tuple[int, float]] = []
-        if storage_dir:
+        if storage_dir and use_semantic:
             try:
                 sem_results = semantic_search(
                     question, storage_dir, document_id, top_k=stage1_limit
@@ -125,15 +143,40 @@ class HybridEvidenceRetriever:
         # Trim to Stage 1 pool
         merged = merged[: stage1_limit]
 
+        if "chemistry" in routes:
+            chemistry_results = self._chemistry_scan(session, document_id, question, limit=stage1_limit)
+            merged = self._merge_ranked_lists(merged, chemistry_results)
+
         if not merged:
             return []
+
+        if not use_reranker:
+            rows_by_id = self._load_rows(session, [cid for cid, _ in merged[:max_evidence]])
+            results: list[EvidenceCandidate] = []
+            for cid, score in merged[:max_evidence]:
+                row = rows_by_id.get(cid)
+                if row:
+                    results.append(_candidate_from_row(row, score=score))
+            return results
 
         # ── Stage 2: Cross-encoder reranking (PaperQA pattern) ────────────
         chunk_ids = [cid for cid, _ in merged]
         rows_by_id = self._load_rows(session, chunk_ids)
 
         stage2_input = [
-            (cid, rows_by_id[cid].text, score)
+            (
+                cid,
+                " ".join(
+                    part
+                    for part in (
+                        rows_by_id[cid].section,
+                        rows_by_id[cid].block_type,
+                        rows_by_id[cid].text,
+                    )
+                    if part
+                ),
+                score,
+            )
             for cid, score in merged
             if cid in rows_by_id
         ]
@@ -149,6 +192,51 @@ class HybridEvidenceRetriever:
 
         return results
 
+    def _chemistry_scan(
+        self,
+        session: Session,
+        document_id: str,
+        question: str,
+        limit: int,
+    ) -> list[tuple[int, float]]:
+        rows = list(
+            session.scalars(
+                select(EvidenceChunkRow).where(
+                    EvidenceChunkRow.document_id == document_id
+                )
+            )
+        )
+        scored: list[tuple[int, float]] = []
+        for row in rows:
+            text = row.text.lower()
+            score = 0.0
+            if any(term in text for term in ("formula", "equation", "reaction", "rwgs")):
+                score += 4.0
+            if any(term in text for term in ("co2", "h2", "co", "h2o", "methanol", "syngas", "dme")):
+                score += 3.0
+            if any(term in text for term in ("reactant", "product")):
+                score += 2.0
+            if re.search(r"(→|->|⇌|<=>|=)", row.text):
+                score += 2.0
+            if row.section and row.section.lower() in {"claims", "detailed description", "summary"}:
+                score += 1.0
+            if score > 0:
+                scored.append((row.id, score))
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return scored[:limit]
+
+    def _merge_ranked_lists(
+        self,
+        primary: list[tuple[int, float]],
+        secondary: list[tuple[int, float]],
+    ) -> list[tuple[int, float]]:
+        merged: dict[int, float] = {}
+        for cid, score in primary:
+            merged[cid] = score
+        for cid, score in secondary:
+            merged[cid] = max(merged.get(cid, score), score)
+        return sorted(merged.items(), key=lambda x: x[1], reverse=True)
+
     def rank(
         self,
         question: str,
@@ -158,7 +246,15 @@ class HybridEvidenceRetriever:
         from dataclasses import replace
         
         stage2_input = [
-            (c.chunk_id, c.text, c.score or 0.0)
+            (
+                c.chunk_id,
+                " ".join(
+                    part
+                    for part in (c.section, c.block_type, c.text)
+                    if part
+                ),
+                c.score or 0.0,
+            )
             for c in candidates
         ]
         # Use Stage 2 reranker directly
@@ -297,6 +393,7 @@ def _route_bonus(routes: list[str], row: EvidenceChunkRow | None) -> float:
         return 0.0
     section = (row.section or "").lower()
     block_type = row.block_type.lower()
+    text = row.text.lower()
     bonus = 0.0
     if "claims" in routes and ("claim" in section or "claim" in block_type):
         bonus += 4.0
@@ -308,6 +405,21 @@ def _route_bonus(routes: list[str], row: EvidenceChunkRow | None) -> float:
     specification_sections = {"abstract", "summary", "background", "description"}
     if "specification" in routes and section in specification_sections:
         bonus += 2.0
+    if "chemistry" in routes and any(
+        term in f"{section_and_type} {text}"
+        for term in (
+            "formula",
+            "reaction",
+            "rwgs",
+            "equation",
+            "reactant",
+            "product",
+            "syngas",
+            "methanol",
+            "fischer-tropsch",
+        )
+    ):
+        bonus += 4.0
     return bonus
 
 

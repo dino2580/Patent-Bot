@@ -63,13 +63,10 @@ _SECTION_PATTERNS = [
 ]
 
 # Claim number detection
-_CLAIM_RE = re.compile(
-    r"^\s*(\d+)\s*[\.\)]\s+(.+?)(?=^\s*\d+\s*[\.\)]|\Z)",
-    re.MULTILINE | re.DOTALL,
+_CLAIM_HEADER_RE = re.compile(
+    r"(?m)^\s*(?:Claim\s+)?(?:\(?(\d+)\)?)[\.\):]\s+"
 )
-_CLAIM_DEP_RE = re.compile(
-    r"\b(?:claim|claims)\s+(\d+)\b", re.IGNORECASE
-)
+_CLAIM_DEP_RE = re.compile(r"\b(?:claim|claims)\s+(\d+)\b", re.IGNORECASE)
 
 
 class PatentChunker:
@@ -101,38 +98,38 @@ class PatentChunker:
         Returns:
             Ordered list of PatentChunk objects.
         """
-        # Combine all text, preserving page/section metadata per block
         all_chunks: list[PatentChunk] = []
         chunk_index = 0
+        current_section = "Detailed Description"
 
-        # Group blocks by detected patent section
-        sections = self._group_by_section(blocks)
+        for b in blocks:
+            text = (b.get("text") or "").strip()
+            page = b.get("page_number")
+            btype = b.get("block_type", "text")
+            section = self._resolve_section(b, current_section)
 
-        for section_name, section_blocks in sections.items():
-            for b in section_blocks:
-                text = (b.get("text") or "").strip()
-                page = b.get("page_number")
-                btype = b.get("block_type", "text")
+            if section != current_section:
+                current_section = section
 
-                if not text or len(text) < self.min_chars:
-                    continue
+            if not text or len(text) < self.min_chars:
+                continue
 
-                # Claims section: split per claim atomically
-                if section_name == "Claims" or btype == "claim":
-                    claim_chunks = self._split_claims(text, page, chunk_index)
-                    all_chunks.extend(claim_chunks)
-                    chunk_index += len(claim_chunks)
-                else:
-                    # Structural paragraph split → recursive token split
-                    sub_chunks = self._split_text(
-                        text,
-                        section=section_name,
-                        page=page,
-                        block_type=btype,
-                        start_index=chunk_index,
-                    )
-                    all_chunks.extend(sub_chunks)
-                    chunk_index += len(sub_chunks)
+            # Claims section: split per claim atomically
+            if section == "Claims" or btype == "claim":
+                claim_chunks = self._split_claims(text, page, chunk_index)
+                all_chunks.extend(claim_chunks)
+                chunk_index += len(claim_chunks)
+            else:
+                # Structural paragraph split → recursive token split
+                sub_chunks = self._split_text(
+                    text,
+                    section=section,
+                    page=page,
+                    block_type=btype,
+                    start_index=chunk_index,
+                )
+                all_chunks.extend(sub_chunks)
+                chunk_index += len(sub_chunks)
 
         return all_chunks
 
@@ -140,17 +137,19 @@ class PatentChunker:
     # Private methods
     # ------------------------------------------------------------------
 
-    def _group_by_section(
-        self, blocks: list[dict]
-    ) -> dict[str, list[dict]]:
-        """Assign each block to a patent section using block.section or heuristic."""
-        sections: dict[str, list[dict]] = {}
-        for b in blocks:
-            sec = (b.get("section") or "").strip() or "Detailed Description"
-            # Normalise section names
-            sec = self._normalise_section(sec)
-            sections.setdefault(sec, []).append(b)
-        return sections
+    def _resolve_section(self, block: dict, current_section: str) -> str:
+        """Resolve a block section using metadata first, then heading text, then context."""
+        raw_section = (block.get("section") or "").strip()
+        text = (block.get("text") or "").strip()
+
+        if raw_section:
+            return self._normalise_section(raw_section)
+
+        detected = self._detect_section_from_text(text)
+        if detected:
+            return detected
+
+        return current_section or "Detailed Description"
 
     def _normalise_section(self, raw: str) -> str:
         raw_upper = raw.upper()
@@ -166,6 +165,15 @@ class PatentChunker:
         if "SUMMARY" in raw_upper:
             return "Summary"
         return raw.strip() or "Detailed Description"
+
+    def _detect_section_from_text(self, text: str) -> str | None:
+        """Detect a section heading from the beginning of a text block."""
+        if not text:
+            return None
+        for pattern, canonical in _SECTION_PATTERNS:
+            if re.search(pattern, text, flags=re.IGNORECASE | re.MULTILINE):
+                return canonical
+        return None
 
     def _split_text(
         self,
@@ -286,7 +294,8 @@ class PatentChunker:
                         block_type=block_type,
                     )
                 )
-            start = end - self.overlap_chars
+            next_start = end - self.overlap_chars
+            start = next_start if next_start > start else start + 1
         return chunks
 
     def _split_claims(
@@ -294,7 +303,7 @@ class PatentChunker:
     ) -> list[PatentChunk]:
         """Split claims section into atomic per-claim chunks."""
         chunks: list[PatentChunk] = []
-        matches = list(_CLAIM_RE.finditer(text))
+        matches = list(_CLAIM_HEADER_RE.finditer(text))
 
         if not matches:
             # Fallback: treat entire text as one claim block
@@ -310,9 +319,11 @@ class PatentChunker:
                 )
             return chunks
 
-        for m in matches:
+        for index, m in enumerate(matches):
             claim_num = int(m.group(1))
-            claim_text = m.group(2).strip()
+            start = m.end()
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            claim_text = text[start:end].strip()
             if not claim_text or len(claim_text) < self.min_chars:
                 continue
 

@@ -524,7 +524,7 @@ class PatentBot {
                 docs[0];
             queueMicrotask(() => {
                 if (!this.currentDocId && preferredDoc && this.documents.has(preferredDoc.document_id)) {
-                    this.selectDocument(preferredDoc.document_id);
+                    this.selectDocument(preferredDoc.document_id, { resetChat: true });
                 }
             });
         }
@@ -565,9 +565,10 @@ class PatentBot {
         }
     }
 
-    async selectDocument(docId) {
+    async selectDocument(docId, options = {}) {
         const doc = this.documents.get(docId);
         if (!doc) return;
+        const resetChat = Boolean(options.resetChat);
 
         this.currentDocId = docId;
         this.currentSessionId = null; // Reset session for new doc
@@ -596,8 +597,30 @@ class PatentBot {
         this.renderDocumentShell(doc);
 
         await this.loadDocumentStatus(docId);
-        await this.restoreSession(docId);
+        if (resetChat) {
+            await this.resetChatHistory(docId);
+        } else {
+            await this.restoreSession(docId);
+        }
         this.els.chatInput.focus();
+    }
+
+    async resetChatHistory(docId) {
+        try {
+            await this.apiFetch(`/chat/documents/${docId}/session`, { method: 'DELETE' });
+        } catch (err) {
+            if (err?.status !== 404) {
+                this.showToast('Failed to clear previous chat history', 'error');
+            }
+        }
+        this.currentSessionId = null;
+        this.currentResponseId = null;
+        const doc = this.documents.get(docId);
+        if (doc) {
+            this.renderDocumentShell(doc);
+        }
+        this.renderEmptyEvidenceState();
+        this.setChatStatus('ready', 'Fresh chat session ready');
     }
 
     renderDocumentShell(doc) {
@@ -714,6 +737,75 @@ class PatentBot {
             .replaceAll("'", '&#39;');
     }
 
+    formatAssistantMarkdown(text) {
+        const source = String(text ?? '').replaceAll('\r\n', '\n');
+        const normalized = this.normalizeChemistryText(source);
+        const lines = normalized.split('\n');
+        const output = [];
+
+        for (const rawLine of lines) {
+            const line = rawLine.trimEnd();
+            const trimmed = line.trim();
+
+            if (!trimmed) {
+                output.push('');
+                continue;
+            }
+
+            if (this.looksLikeReactionLine(trimmed)) {
+                if (output.length && output[output.length - 1] !== '') {
+                    output.push('');
+                }
+                output.push('```reaction');
+                output.push(trimmed);
+                output.push('```');
+                output.push('');
+                continue;
+            }
+
+            output.push(line);
+        }
+
+        let formatted = output.join('\n');
+        formatted = formatted.replace(
+            /(?<![\w>])\((E\d+(?:\s*,\s*E\d+)*)\)/g,
+            '<span class="citation-chip">($1)</span>',
+        );
+        return formatted.trim();
+    }
+
+    normalizeChemistryText(text) {
+        let value = String(text ?? '');
+        value = value
+            .replaceAll('\\[', '')
+            .replaceAll('\\]', '')
+            .replaceAll('\\(', '')
+            .replaceAll('\\)', '')
+            .replace(/\\text\{([^}]*)\}/g, '$1')
+            .replace(/\\mathrm\{([^}]*)\}/g, '$1')
+            .replace(/\\bf\{([^}]*)\}/g, '$1')
+            .replace(/\\rightarrow/g, '→')
+            .replace(/\\leftarrow/g, '←')
+            .replace(/\\leftrightarrow/g, '↔')
+            .replace(/\\rightharpoonup/g, '→')
+            .replace(/\\cdot/g, '·')
+            .replace(/\\,/g, ' ')
+            .replace(/\\!/g, '')
+            .replace(/\\%/g, '%');
+        value = value.replace(/([A-Za-z])_(\d+)/g, '$1$2');
+        value = value.replace(/([A-Za-z])\^\{?(\d+)\}?/g, '$1$2');
+        value = value.replace(/\\+/g, '');
+        return value;
+    }
+
+    looksLikeReactionLine(text) {
+        if (!text) return false;
+        if (!/(?:→|->|⇌|<=>|↔)/.test(text)) return false;
+        if (/^[-*]\s+/.test(text)) return false;
+        if (/^###?\s+/.test(text)) return false;
+        return /[A-Za-z]/.test(text) && /[A-Z][a-z]?\d?/.test(text);
+    }
+
     async handleUpload(files) {
         if (!files.length) return;
         const miniBar = document.querySelector('.mini-fill');
@@ -764,6 +856,7 @@ class PatentBot {
         const text = this.els.chatInput.value.trim();
         if (!text || this.isStreaming || !this.currentDocId) return;
 
+        const draftText = text;
         this.els.chatInput.value = '';
         this.appendMessage('user', text);
         this.isStreaming = true;
@@ -805,22 +898,35 @@ class PatentBot {
                 for (const line of lines) {
                     if (line.startsWith('data: ')) {
                         const data = line.slice(6);
+                        if (data.trim().startsWith('[Error]')) {
+                            throw new Error(data.trim().replace(/^\[Error\]\s*/, '') || 'The chat request failed');
+                        }
                         if (!botMsgEl) {
                             this.hideTypingIndicator();
                             botMsgEl = this.appendMessage('bot', '');
                             contentEl = botMsgEl.querySelector('.msg-content');
+                            contentEl.classList.add('streaming-draft');
                         }
                         console.log('[API] STREAM chunk', data);
                         fullText += data;
-                        contentEl.innerHTML = marked.parse(fullText);
+                        contentEl.textContent = fullText;
                         this.setChatStatus('drafting', 'Synthesizing answer from the retrieved evidence');
                         this.els.chatMessages.scrollTop = this.els.chatMessages.scrollHeight;
                     }
                 }
             }
             
+            if (botMsgEl && contentEl) {
+                contentEl.classList.remove('streaming-draft');
+                contentEl.innerHTML = marked.parse(this.formatAssistantMarkdown(fullText));
+                this.decorateRenderedMarkdown(contentEl);
+            }
+
             // After stream, fetch the full response details and show evidence.
-            await this.restoreSession(this.currentDocId);
+            const sessionData = await this.restoreSession(this.currentDocId, { preserveMessages: true });
+            if (botMsgEl && sessionData?.latest_response) {
+                this.setAssistantMeta(botMsgEl, sessionData.latest_response);
+            }
             this.setChatStatus('ready', 'Answer grounded in retrieved patent evidence');
             this.hideTypingIndicator();
 
@@ -828,6 +934,9 @@ class PatentBot {
             this.hideTypingIndicator();
             this.appendMessage('bot', `**Error**: ${err.message}`);
             this.setChatStatus('error', 'The chat request failed');
+            this.els.chatInput.value = draftText;
+            this.els.chatInput.dispatchEvent(new Event('input', { bubbles: true }));
+            this.els.chatInput.focus();
         } finally {
             this.hideTypingIndicator();
             this.isStreaming = false;
@@ -857,26 +966,33 @@ class PatentBot {
         await this.handleSendMessage();
     }
 
-    async restoreSession(docId) {
+    async restoreSession(docId, options = {}) {
+        const preserveMessages = Boolean(options.preserveMessages);
         try {
             const data = await this.apiFetch(`/chat/documents/${docId}/session`, {
                 method: 'GET',
             }, { allowStatuses: [404] });
             if (!data) {
-                this.els.evidenceList.innerHTML = '';
-                return;
+                if (!preserveMessages) {
+                    this.els.evidenceList.innerHTML = '';
+                }
+                return null;
             }
             this.currentSessionId = data.session_id;
-            this.els.chatMessages.innerHTML = '';
-            (data.messages || []).forEach((message) => {
-                this.appendMessage(message.role === 'assistant' ? 'bot' : 'user', message.content || '');
-            });
-            if (!data.messages || data.messages.length === 0) {
-                this.renderDocumentShell(this.documents.get(docId));
+            if (!preserveMessages) {
+                this.els.chatMessages.innerHTML = '';
+                (data.messages || []).forEach((message) => {
+                    this.appendMessage(message.role === 'assistant' ? 'bot' : 'user', message.content || '');
+                });
+                if (!data.messages || data.messages.length === 0) {
+                    this.renderDocumentShell(this.documents.get(docId));
+                }
             }
             this.renderLatestEvidence(data.latest_response);
+            return data;
         } catch (err) {
             this.showToast('Failed to restore session', 'error');
+            return null;
         }
     }
 
@@ -902,8 +1018,9 @@ class PatentBot {
                         <span class="evidence-badge">${confidence}</span>
                     </div>
                 </div>
-                <div class="evidence-text">${marked.parse(item.text || '')}</div>
+                <div class="evidence-text">${marked.parse(this.normalizeChemistryText(item.text || ''))}</div>
             `;
+            this.decorateRenderedMarkdown(row.querySelector('.evidence-text'));
             this.els.evidenceList.appendChild(row);
         });
         if (latest?.insufficient_evidence) {
@@ -965,13 +1082,97 @@ class PatentBot {
         if (!text) {
             msg.classList.add('empty');
         }
+        const renderedText = role === 'bot' ? this.formatAssistantMarkdown(text) : text;
         msg.innerHTML = `
             <div class="msg-avatar ${role}">${role === 'bot' ? 'AI' : 'U'}</div>
-            <div class="msg-content">${marked.parse(text)}</div>
+            <div class="message-body">
+                <div class="msg-content">${marked.parse(renderedText)}</div>
+                ${role === 'bot' ? '<div class="msg-footer" hidden></div>' : ''}
+            </div>
         `;
+        if (role === 'bot') {
+            this.decorateRenderedMarkdown(msg.querySelector('.msg-content'));
+        }
         this.els.chatMessages.appendChild(msg);
         this.els.chatMessages.scrollTop = this.els.chatMessages.scrollHeight;
         return msg;
+    }
+
+    setAssistantMeta(messageEl, latestResponse) {
+        if (!messageEl || !latestResponse) return;
+        const footer = messageEl.querySelector('.msg-footer');
+        if (!footer) return;
+        const parts = [];
+        if (latestResponse.model) {
+            parts.push(`Model ${latestResponse.model}`);
+        }
+        if (typeof latestResponse.estimated_cost_usd === 'number') {
+            parts.push(`API cost ${this.formatCost(latestResponse.estimated_cost_usd)}`);
+        }
+        if (latestResponse.confidence) {
+            parts.push(`Confidence ${String(latestResponse.confidence).toUpperCase()}`);
+        }
+        if (!parts.length) return;
+        footer.hidden = false;
+        footer.textContent = parts.join(' · ');
+    }
+
+    formatCost(value) {
+        const amount = Number(value);
+        if (!Number.isFinite(amount)) return '$0.00';
+        if (amount > 0 && amount < 0.01) {
+            return `$${amount.toFixed(4)}`;
+        }
+        return `$${amount.toFixed(2)}`;
+    }
+
+    decorateRenderedMarkdown(root) {
+        if (!root) return;
+        root.classList.add('assistant-markdown');
+
+        const directChildren = Array.from(root.children);
+        const firstParagraph = directChildren.find((node) => node.tagName === 'P' && node.textContent.trim().length > 0);
+        if (firstParagraph) {
+            firstParagraph.classList.add('answer-intro');
+        }
+
+        directChildren.forEach((node) => {
+            const text = node.textContent?.trim() || '';
+            const lower = text.toLowerCase();
+            if (node.tagName === 'H1' || node.tagName === 'H2' || node.tagName === 'H3' || node.tagName === 'H4') {
+                node.classList.add('answer-section');
+                if (/^(summary|main reactions|side reactions|evidence|notes|reaction|conditions)$/i.test(text)) {
+                    node.classList.add('answer-section-major');
+                }
+            }
+            if (lower.includes('weak evidence match') || lower.includes('the retrieved chunks only loosely support') || lower.includes('treat it as tentative')) {
+                node.classList.add('answer-callout', 'answer-callout-weak');
+            }
+        });
+
+        const reactionBlocks = root.querySelectorAll('pre > code.language-reaction, code.language-reaction');
+        reactionBlocks.forEach((code) => {
+            code.closest('pre')?.classList.add('reaction-block');
+        });
+
+        const blocks = root.querySelectorAll('p, li, blockquote');
+        blocks.forEach((node) => {
+            const text = node.textContent?.trim() || '';
+            if (this.looksLikeReactionLine(text)) {
+                node.classList.add('reaction-inline');
+            }
+            if (/^\(E\d+(?:\s*,\s*E\d+)*\)$/.test(text)) {
+                node.classList.add('citation-line');
+            }
+        });
+
+        const evidenceLabels = root.querySelectorAll('strong, b');
+        evidenceLabels.forEach((node) => {
+            const text = node.textContent?.trim() || '';
+            if (/^(summary|main reactions|side reactions|evidence|notes|reaction|conditions):?$/i.test(text)) {
+                node.classList.add('answer-label');
+            }
+        });
     }
 
     showToast(msg, type = 'success') {

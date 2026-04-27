@@ -5,6 +5,12 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from dotenv import load_dotenv
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(_PROJECT_ROOT / ".env", override=False)
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -18,6 +24,7 @@ class Settings:
     openai_chat_model: str
     openai_timeout_seconds: float
     ocr_confidence_threshold: float
+    chat_min_evidence_score: float = 2.0
 
 
 @lru_cache
@@ -34,6 +41,7 @@ def get_settings() -> Settings:
         openai_chat_model=os.getenv("PATENT_BOT_OPENAI_CHAT_MODEL", "gpt-5-nano"),
         openai_timeout_seconds=float(os.getenv("PATENT_BOT_OPENAI_TIMEOUT_SECONDS", "60")),
         ocr_confidence_threshold=float(os.getenv("PATENT_BOT_OCR_CONFIDENCE_THRESHOLD", "0.85")),
+        chat_min_evidence_score=float(os.getenv("PATENT_BOT_CHAT_MIN_EVIDENCE_SCORE", "2")),
     )
 
 

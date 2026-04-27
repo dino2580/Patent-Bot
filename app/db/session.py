@@ -28,6 +28,7 @@ def get_engine() -> Engine:
         if settings.db_url.startswith("sqlite"):
             event.listen(_engine, "connect", _configure_sqlite_connection)
         Base.metadata.create_all(bind=_engine)
+        _migrate_sqlite_schema(_engine)
     return _engine
 
 
@@ -57,6 +58,10 @@ def new_session() -> Session:
 
 
 def reset_engine_for_tests() -> None:
+    reset_engine()
+
+
+def reset_engine() -> None:
     global _engine, _session_factory
     if _engine is not None:
         _engine.dispose()
@@ -100,6 +105,26 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                     "UPDATE chat_responses "
                     "SET follow_up_suggestions_json = '[]' "
                     "WHERE follow_up_suggestions_json IS NULL"
+                )
+            if "estimated_cost_usd" not in columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE chat_responses "
+                    "ADD COLUMN estimated_cost_usd FLOAT DEFAULT 0.0"
+                )
+                connection.exec_driver_sql(
+                    "UPDATE chat_responses "
+                    "SET estimated_cost_usd = 0.0 "
+                    "WHERE estimated_cost_usd IS NULL"
+                )
+            if "presentation_json" not in columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE chat_responses "
+                    "ADD COLUMN presentation_json TEXT DEFAULT '{}'"
+                )
+                connection.exec_driver_sql(
+                    "UPDATE chat_responses "
+                    "SET presentation_json = '{}' "
+                    "WHERE presentation_json IS NULL"
                 )
 
 
